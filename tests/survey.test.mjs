@@ -594,3 +594,67 @@ test('payment slips: admin or the organizer only; only 正取 participants; free
   assert.match((await call('/api/admin/activities', { body: surveyBody({ pay_due: '11/6' }), as: ADMIN })).data.error, /繳費期限/);
   void DB;
 });
+
+// ---------- 恢復誤取消的報名（營隊） ----------
+const adminRegs = async (call, id) => (await call(`/api/admin/activities/${id}/registrations`, { as: ADMIN })).data.registrations;
+const restore = (call, id, rid) => call(`/api/admin/activities/${id}/registrations/${rid}/restore`, { body: {}, as: ADMIN });
+const cancel = (call, id, rid) => call(`/api/admin/activities/${id}/registrations/${rid}/cancel`, { body: { reason: '誤按' }, as: ADMIN });
+
+test('restore camp registration: works after the deadline; refused when it would exceed the cap', async () => {
+  const { call, DB } = setup();
+  const id = await openSurvey(call, { max_participants: 5, overflow_mode: 'close', min_participants: 0 });
+  assert.equal((await call('/api/registrations', { body: reg(id, '701', roster3(1)), as: T1 })).status, 201);
+  const rid = (await adminRegs(call, id))[0].id;
+  assert.equal((await cancel(call, id, rid)).status, 200);
+  DB.raw.prepare(`UPDATE activities SET deadline_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`).run(id);
+  const ok = await restore(call, id, rid);
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.registration.status, 'pending');
+  // 再取消，期間名額被別班占走 → 恢復會超額，拒絕
+  assert.equal((await cancel(call, id, rid)).status, 200);
+  DB.raw.prepare(`UPDATE activities SET deadline_at = '2099-01-01T00:00:00.000Z' WHERE id = ?`).run(id);
+  assert.equal((await call('/api/registrations', { body: reg(id, '702', roster3(1)), as: T2 })).status, 201);
+  const full = await restore(call, id, rid);
+  assert.equal(full.status, 409);
+  assert.match(full.data.error, /超過人數上限/);
+});
+
+test('restore student-fill registration: refused when the same email or seat already registered again', async () => {
+  const { call } = setup();
+  const id = await openSurvey(call, { fill_mode: 'student', max_students_per_class: 5, min_participants: 0 });
+  assert.equal((await call('/api/registrations', { body: stu(id, '701', 3, '王小明', '男'), as: 's1@st.tc.edu.tw' })).status, 201);
+  const rid = (await adminRegs(call, id))[0].id;
+  assert.equal((await cancel(call, id, rid)).status, 200);
+  assert.equal((await restore(call, id, rid)).status, 200);
+  // 本人取消後已重新報名 → 舊的那筆不能恢復
+  assert.equal((await cancel(call, id, rid)).status, 200);
+  assert.equal((await call('/api/registrations', { body: stu(id, '702', 4, '王小明', '男'), as: 's1@st.tc.edu.tw' })).status, 201);
+  assert.match((await restore(call, id, rid)).data.error, /Email 已經有另一筆有效報名/);
+  // 同班同座號被別人報名 → 也不能恢復
+  const other = (await adminRegs(call, id)).find(r => r.status !== 'cancelled').id;
+  assert.equal((await cancel(call, id, other)).status, 200);
+  assert.equal((await call('/api/registrations', { body: stu(id, '701', 3, '別人', '男'), as: 's2@st.tc.edu.tw' })).status, 201);
+  assert.match((await restore(call, id, rid)).data.error, /同班同座號/);
+});
+
+test('restore after camp lottery: selected students need a free seat; students cancelled before the draw join the end of the waiting list', async () => {
+  const { call, DB } = setup();
+  const id = await openSurvey(call, { max_participants: 4, overflow_mode: 'lottery', min_participants: 0 });
+  for (const [i, c] of ['701', '702', '703'].entries()) {
+    assert.equal((await call('/api/registrations', { body: reg(id, c, roster3(1)), as: `l${i}@st.tc.edu.tw` })).status, 201);
+  }
+  const regs = await adminRegs(call, id);
+  const early = regs.find(r => r.class_code === '703').id;
+  assert.equal((await cancel(call, id, early)).status, 200);   // 抽籤前取消
+  DB.raw.prepare(`UPDATE activities SET deadline_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`).run(id);
+  assert.equal((await call(`/api/admin/activities/${id}/draw`, { body: {}, as: ADMIN })).status, 200);
+  const ok = await restore(call, id, early);
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  const ranks = DB.raw.prepare(`SELECT draw_result, draw_rank FROM registration_students WHERE registration_id = ? ORDER BY seat_no`).all(early).map(r => [r.draw_result, r.draw_rank]);
+  assert.deepEqual(ranks, [['not_selected', 7], ['not_selected', 8], ['not_selected', 9]]);
+  // 有錄取學生的班取消 → 遞補一位 → 恢復會超過錄取名額
+  const withWinner = DB.raw.prepare(`SELECT registration_id FROM registration_students WHERE draw_result = 'selected' LIMIT 1`).get().registration_id;
+  assert.equal((await cancel(call, id, withWinner)).status, 200);
+  assert.equal((await call(`/api/admin/activities/${id}/backfill`, { body: {}, as: ADMIN })).status, 200);
+  assert.match((await restore(call, id, withWinner)).data.error, /錄取名額已滿/);
+});

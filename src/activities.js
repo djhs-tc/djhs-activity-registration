@@ -632,16 +632,127 @@ export async function listRegistrations(db, activityId) {
 // 抽籤前取消：抽籤候選中最早報名者自動遞補為優先錄取；被取消的班級可重新報名（排在最後）。
 // 抽籤後取消：不重新計算，名額異動由管理員人工處理。
 export async function cancelRegistration(db, admin, activityId, registrationId, reason) {
-  const [res] = await db.batch([
-    db.prepare(`UPDATE registrations SET status = 'cancelled' WHERE id = ?1 AND activity_id = ?2 AND status != 'cancelled'`).bind(registrationId, activityId),
+  // 稽核紀錄先寫（記下取消前的狀態 from，恢復報名時用），再更新；兩者在同一交易內。
+  const [, res] = await db.batch([
     db.prepare(
       `INSERT INTO audit_logs (actor_email, action, activity_id, details_json)
-       SELECT ?1, 'registration_cancel', activity_id, json_object('registration_id', id, 'class_code', class_code, 'reason', ?3)
-       FROM registrations WHERE id = ?2 AND activity_id = ?4 AND status = 'cancelled' AND changes() = 1`
+       SELECT ?1, 'registration_cancel', activity_id, json_object('registration_id', id, 'class_code', class_code, 'reason', ?3, 'from', status)
+       FROM registrations WHERE id = ?2 AND activity_id = ?4 AND status != 'cancelled'`
     ).bind(admin.email, registrationId, String(reason || '').slice(0, 200), activityId),
+    db.prepare(`UPDATE registrations SET status = 'cancelled' WHERE id = ?1 AND activity_id = ?2 AND status != 'cancelled'`).bind(registrationId, activityId),
     ...recomputePriority(db, activityId, admin.email, 'registration_cancel')
   ]);
   if (!res.meta.changes) throw new HttpError(404, '找不到此報名或已取消');
+}
+
+// ---------- 恢復已取消的報名（管理員，用於誤按取消） ----------
+// 恢復後保留原本的送出時間，所以會回到原本的順序。規則：
+// - 講座抽籤前：回到抽籤候選，再依送出時間重算優先名額（可能讓較晚報名的班從優先錄取改回抽籤候選，會記錄在稽核紀錄）。
+// - 講座抽籤後：依取消前的狀態恢復；原本占名額（優先錄取／抽籤錄取）的，要還有空出的名額才能恢復。
+//   抽籤前就取消的（沒有參加抽籤），抽籤後不能恢復，請改用補報名。
+// - 營隊：有人數上限且不是「超過名額抽籤」時，恢復後不可超過上限（含候補制，避免把已錄取的人擠成候補）；
+//   已抽籤的營隊，原本錄取的學生要有空出的名額，抽籤前就取消的學生排到未錄取名單最後。
+// - 學生填寫：同一 Email、同班同座號已有其他有效報名（例如已重新報名）時不能恢復；每班人數上限照算。
+// 所有名額與重複檢查都在同一個 UPDATE 敘述內，避免同時操作造成超額。
+const RESTORE_CHECKS = {
+  // 講座名額：要占名額的狀態，需優先＋抽籤名額大於目前錄取班數
+  lectureSeat: `(?3 NOT IN ('priority','selected') OR (SELECT priority_quota + lottery_quota FROM activities WHERE id = ?2)
+    > (SELECT COUNT(*) FROM registrations r2 WHERE r2.activity_id = ?2 AND r2.status IN ('priority','selected')))`,
+  surveyCap: `NOT EXISTS (SELECT 1 FROM activities a WHERE a.id = ?2 AND a.kind = 'survey' AND a.max_participants > 0 AND a.overflow_mode != 'lottery'
+    AND (SELECT COUNT(*) FROM registration_students s JOIN registrations r ON r.id = s.registration_id WHERE r.activity_id = ?2 AND r.status != 'cancelled' AND s.status = 'active')
+      + (SELECT COUNT(*) FROM registration_students WHERE registration_id = ?1 AND status = 'active') > a.max_participants)`,
+  surveyDrawn: `NOT EXISTS (SELECT 1 FROM activities a WHERE a.id = ?2 AND a.kind = 'survey' AND a.overflow_mode = 'lottery' AND a.lottery_at IS NOT NULL
+    AND (SELECT COUNT(*) FROM registration_students s JOIN registrations r ON r.id = s.registration_id WHERE r.activity_id = ?2 AND r.status != 'cancelled' AND s.status = 'active' AND s.draw_result = 'selected')
+      + (SELECT COUNT(*) FROM registration_students WHERE registration_id = ?1 AND status = 'active' AND draw_result = 'selected') > a.max_participants)`,
+  sameEmail: `NOT EXISTS (SELECT 1 FROM registrations me JOIN registrations o ON o.activity_id = me.activity_id AND o.teacher_email = me.teacher_email
+    WHERE me.id = ?1 AND me.submitter = 'student' AND o.id != me.id AND o.submitter = 'student' AND o.status != 'cancelled')`,
+  seatTaken: `NOT EXISTS (SELECT 1 FROM registrations me JOIN registration_students ms ON ms.registration_id = me.id
+    JOIN registrations o ON o.activity_id = me.activity_id AND o.class_code = me.class_code AND o.id != me.id AND o.status != 'cancelled'
+    JOIN registration_students os ON os.registration_id = o.id AND os.seat_no = ms.seat_no
+    WHERE me.id = ?1 AND me.submitter = 'student')`,
+  classLimit: `NOT EXISTS (SELECT 1 FROM registrations me JOIN activities a ON a.id = me.activity_id
+    WHERE me.id = ?1 AND me.submitter = 'student' AND a.max_students_per_class IS NOT NULL
+      AND (SELECT COUNT(*) FROM registration_students s JOIN registrations r ON r.id = s.registration_id
+           WHERE r.activity_id = me.activity_id AND r.class_code = me.class_code AND r.status != 'cancelled' AND s.status = 'active')
+        + (SELECT COUNT(*) FROM registration_students WHERE registration_id = ?1 AND status = 'active') > a.max_students_per_class)`
+};
+const RESTORE_MESSAGES = {
+  lectureSeat: '名額已滿（空出的名額可能已由其他班遞補），無法恢復',
+  surveyCap: '名額已滿，恢復後會超過人數上限，無法恢復',
+  surveyDrawn: '錄取名額已滿（空出的名額可能已由其他學生遞補），無法恢復',
+  sameEmail: '這個 Email 已經有另一筆有效報名（可能已重新報名），無法恢復',
+  seatTaken: '同班同座號已經有另一筆有效報名（可能已重新報名），無法恢復',
+  classLimit: '這個班的報名人數已達上限，無法恢復'
+};
+
+export async function restoreRegistration(db, admin, activityId, registrationId) {
+  const a = await getActivity(db, activityId);
+  if (!a) throw new HttpError(404, '找不到此活動');
+  if (a.cancelled_at) throw new HttpError(409, '活動已取消，不能恢復報名');
+  if (a.status === 'archived') throw new HttpError(409, '活動已封存，不能恢復報名');
+  const r = await db.prepare(
+    'SELECT id, class_code, status, draw_rank, backfilled_at, supplement_at FROM registrations WHERE id = ?1 AND activity_id = ?2'
+  ).bind(registrationId, activityId).first();
+  if (!r) throw new HttpError(404, '找不到此報名');
+  if (r.status !== 'cancelled') throw new HttpError(409, '這筆報名沒有被取消，不需要恢復');
+
+  let target;
+  if (a.kind === 'survey') target = 'pending';
+  else if (!a.lottery_at) target = 'lottery_pool';
+  else {
+    const log = await db.prepare(
+      `SELECT json_extract(details_json, '$.from') AS from_status FROM audit_logs
+       WHERE action = 'registration_cancel' AND activity_id = ?1 AND json_extract(details_json, '$.registration_id') = ?2 ORDER BY id DESC LIMIT 1`
+    ).bind(activityId, registrationId).first();
+    let from = log && log.from_status;
+    // 舊的取消紀錄沒有記下取消前的狀態：由抽籤結果推回
+    if (!from) {
+      if (r.supplement_at || r.backfilled_at) from = 'selected';
+      else if (r.draw_rank) from = r.draw_rank <= a.lottery_quota ? 'selected' : 'not_selected';
+    }
+    if (from === 'lottery_pool') throw new HttpError(409, '這筆報名在抽籤前就已取消，沒有參加抽籤，抽籤後不能恢復。如有空出的名額，可改用「補報名」');
+    if (!['priority', 'selected', 'not_selected'].includes(from)) throw new HttpError(409, '查不到這筆報名取消前的狀態，無法自動恢復');
+    target = from;
+  }
+
+  const checks = Object.keys(RESTORE_CHECKS);
+  let results;
+  try {
+    results = await db.batch([
+      db.prepare(
+        `UPDATE registrations SET status = ?3
+         WHERE id = ?1 AND activity_id = ?2 AND status = 'cancelled'
+           AND EXISTS (SELECT 1 FROM activities a WHERE a.id = ?2 AND a.cancelled_at IS NULL AND a.status != 'archived' AND a.lottery_at IS ?4)
+           AND ${checks.map(k => RESTORE_CHECKS[k]).join(' AND ')}`
+      ).bind(registrationId, activityId, target, a.lottery_at || null),
+      db.prepare(
+        `INSERT INTO audit_logs (actor_email, action, activity_id, details_json)
+         SELECT ?1, 'registration_restore', activity_id, json_object('registration_id', id, 'class_code', class_code, 'to', status)
+         FROM registrations WHERE id = ?2 AND changes() = 1`
+      ).bind(admin.email, registrationId),
+      // 已抽籤的營隊：抽籤前就取消的學生沒有參加抽籤，排到未錄取名單最後（與「恢復參加」相同）
+      db.prepare(
+        `UPDATE registration_students SET draw_result = 'not_selected', draw_rank = x.rk
+         FROM (SELECT s.id, (SELECT COALESCE(MAX(s4.draw_rank), 0) FROM registration_students s4 JOIN registrations r4 ON r4.id = s4.registration_id WHERE r4.activity_id = ?2)
+                 + ROW_NUMBER() OVER (ORDER BY s.seat_no, s.id) AS rk
+               FROM registration_students s WHERE s.registration_id = ?1 AND s.draw_result IS NULL) AS x
+         WHERE registration_students.id = x.id AND EXISTS (
+           SELECT 1 FROM registrations r JOIN activities a ON a.id = r.activity_id
+           WHERE r.id = ?1 AND r.status != 'cancelled' AND a.kind = 'survey' AND a.overflow_mode = 'lottery' AND a.lottery_at IS NOT NULL)`
+      ).bind(registrationId, activityId),
+      ...(a.kind !== 'survey' && !a.lottery_at ? recomputePriority(db, activityId, admin.email, 'registration_restore') : [])
+    ]);
+  } catch (e) {
+    if (/UNIQUE/i.test(String(e && e.message))) throw new HttpError(409, `${r.class_code} 班已經有另一筆有效報名（可能已重新報名），無法恢復。如要恢復這一筆，請先取消另一筆。`);
+    throw e;
+  }
+  if (!results[0].meta.changes) {
+    const row = await db.prepare(`SELECT ${checks.map(k => `(${RESTORE_CHECKS[k]}) AS ${k}`).join(', ')}`)
+      .bind(registrationId, activityId, target).first();
+    const failed = checks.find(k => row && !row[k]);
+    throw new HttpError(409, failed ? RESTORE_MESSAGES[failed] : '報名或活動狀態已變更，請重新整理後再試');
+  }
+  return db.prepare('SELECT id, class_code, status FROM registrations WHERE id = ?1').bind(registrationId).first();
 }
 
 // ---------- 自動抽籤（Cron Trigger 每 5 分鐘呼叫） ----------

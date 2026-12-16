@@ -36,7 +36,8 @@ test('organizer is required and normalized', () => {
 
 test('public listing shows organizer name but never the organizer email', async () => {
   const call = setup();
-  const c = JSON.parse((await call('/api/admin/activities', { json: body(), as: ADMIN })).text);
+  // 公開列表只顯示尚未結束的活動：活動日期放在未來，測試才不會因日期過去而失敗
+  const c = JSON.parse((await call('/api/admin/activities', { json: body({ starts_date: '2099-11-12', ends_date: '2099-11-12' }), as: ADMIN })).text);
   assert.equal(c.activity.organizer_email, 'lin@st.tc.edu.tw');
   await call(`/api/admin/activities/${c.activity.id}/status`, { json: { status: 'open' }, as: ADMIN });
   const pub = JSON.parse((await call('/api/activities')).text).activities[0];

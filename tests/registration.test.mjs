@@ -519,3 +519,73 @@ test('after the lottery: information can be edited, locked fields cannot; archiv
   DB.raw.prepare(`UPDATE activities SET status='archived' WHERE id='A'`).run();
   await assert.rejects(updateActivity(DB, admin, 'A', validateActivity(editBody())), /已封存/);
 });
+
+// ---------- 恢復誤取消的報名 ----------
+test('restore before the lottery: back in original order, priority recomputed, audit logged', async () => {
+  const { restoreRegistration } = await import('../src/activities.js');
+  const { DB, status, idOf } = await seeded(2, 4);
+  const rid = idOf('701');
+  await cancelRegistration(DB, admin, 'A', rid, '誤按');
+  assert.deepEqual(status(), { 702: 'priority', 703: 'priority', 704: 'lottery_pool' });
+  const r = await restoreRegistration(DB, admin, 'A', rid);
+  assert.equal(r.status, 'priority');
+  assert.deepEqual(status(), { 701: 'priority', 702: 'priority', 703: 'lottery_pool', 704: 'lottery_pool' });
+  await assert.rejects(restoreRegistration(DB, admin, 'A', rid), /沒有被取消/);
+  const log = JSON.parse(DB.raw.prepare(`SELECT details_json FROM audit_logs WHERE action='registration_restore'`).get().details_json);
+  assert.deepEqual(log, { registration_id: rid, class_code: '701', to: 'lottery_pool' });
+  const cancelLog = JSON.parse(DB.raw.prepare(`SELECT details_json FROM audit_logs WHERE action='registration_cancel'`).get().details_json);
+  assert.equal(cancelLog.from, 'priority');
+});
+
+test('restore refused when the class already re-registered, or the activity is cancelled', async () => {
+  const { restoreRegistration, cancelActivity } = await import('../src/activities.js');
+  const { DB, idOf } = await seeded(2, 3);
+  const rid = idOf('701');
+  await cancelRegistration(DB, admin, 'A', rid, 'x');
+  await register(DB, { email: teacher(1) }, { activityId: 'A', classCode: '701', teacherName: 'n', accompany: 'no', notes: '' }, '2026-10-21T00:00:00.000Z');
+  await assert.rejects(restoreRegistration(DB, admin, 'A', rid), /另一筆有效報名/);
+  await cancelActivity(DB, admin, 'A', '颱風');
+  await assert.rejects(restoreRegistration(DB, admin, 'A', rid), /活動已取消/);
+});
+
+test('restore after the lottery: winner gets the seat back only if not yet backfilled; loser returns to the waiting list', async () => {
+  const { restoreRegistration, backfillNext } = await import('../src/activities.js');
+  const { DB, idOf } = await seeded(1, 5);
+  await drawLottery(DB, admin, 'A', '2026-11-07T00:00:00.000Z', new Uint8Array(32).fill(2));
+  const winner = DB.raw.prepare(`SELECT class_code FROM registrations WHERE status='selected'`).get().class_code;
+  const loser = DB.raw.prepare(`SELECT class_code FROM registrations WHERE status='not_selected' ORDER BY draw_rank DESC`).get().class_code;
+  const prio = idOf('701');
+  // 優先錄取的班誤取消 → 恢復為優先錄取
+  await cancelRegistration(DB, admin, 'A', prio, '誤按');
+  assert.equal((await restoreRegistration(DB, admin, 'A', prio)).status, 'priority');
+  // 未錄取的班取消後恢復 → 回到未錄取（候補）
+  const lid = idOf(loser);
+  await cancelRegistration(DB, admin, 'A', lid, 'x');
+  assert.equal((await restoreRegistration(DB, admin, 'A', lid)).status, 'not_selected');
+  // 錄取的班取消、名額已遞補給別班 → 不能恢復
+  const wid = idOf(winner);
+  await cancelRegistration(DB, admin, 'A', wid, '誤按');
+  await backfillNext(DB, admin, 'A', '2026-11-08T00:00:00.000Z');
+  await assert.rejects(restoreRegistration(DB, admin, 'A', wid), /名額已滿/);
+});
+
+test('restore after the lottery: a class cancelled before the draw cannot be restored', async () => {
+  const { restoreRegistration } = await import('../src/activities.js');
+  const { DB, idOf } = await seeded(1, 4);
+  const rid = idOf('704');
+  await cancelRegistration(DB, admin, 'A', rid, 'x');
+  await drawLottery(DB, admin, 'A', '2026-11-07T00:00:00.000Z', new Uint8Array(32).fill(3));
+  await assert.rejects(restoreRegistration(DB, admin, 'A', rid), /抽籤前就已取消/);
+});
+
+test('restore API is admin only', async () => {
+  const { call } = setup();
+  const id = await openActivity(call);
+  await call('/api/registrations', { method: 'POST', body: reg(id, '701'), as: teacher(1) });
+  const rid = (await call(`/api/admin/activities/${id}/registrations`, { as: ADMIN })).data.registrations[0].id;
+  assert.equal((await call(`/api/admin/activities/${id}/registrations/${rid}/cancel`, { method: 'POST', body: { reason: '誤按' }, as: ADMIN })).status, 200);
+  assert.equal((await call(`/api/admin/activities/${id}/registrations/${rid}/restore`, { method: 'POST', body: {}, as: teacher(1) })).status, 403);
+  const ok = await call(`/api/admin/activities/${id}/registrations/${rid}/restore`, { method: 'POST', body: {}, as: ADMIN });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.registration.status, 'priority');
+});

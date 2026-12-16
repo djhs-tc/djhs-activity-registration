@@ -51,6 +51,7 @@ GitHub main 推送 ──► Cloudflare Workers Builds（deploy command: npx wra
 | GET | `/api/admin/activities/:id/registrations` | 管理員 | 報名名單與抽籤紀錄 |
 | GET | `/api/admin/activities/:id/registrations.csv` | 管理員 | CSV 匯出（Excel 可直接開啟，已防公式注入） |
 | POST | `/api/admin/activities/:id/registrations/:rid/cancel` | 管理員 | 取消某班報名 `{reason}` |
+| POST | `/api/admin/activities/:id/registrations/:rid/restore` | 管理員 | 恢復誤取消的報名（保留原送出時間與順序；名額不足時拒絕） |
 | GET | `/api/admin/activities/:id/calendar.ics` | 管理員 | 行事曆檔：開放報名、報名截止、活動當天三個事件，內建前 1 天／前 1 小時提醒，承辦人列為與會者 |
 | POST | `/api/admin/activities/:id/draw` | 管理員 | 執行抽籤（截止後、僅一次；意願調查不適用） |
 | POST | `/api/admin/activities/:id/backfill` | 管理員 | 抽籤後手動遞補：依抽籤序錄取下一位未錄取者（一次一位，需有空缺） |
@@ -78,8 +79,9 @@ GitHub main 推送 ──► Cloudflare Workers Builds（deploy command: npx wra
   - **修改名額**：依同一規則重新計算；調低名額時，較晚報名的優先錄取班級會改為抽籤候選（畫面會先確認）。
   - 每次狀態異動都寫入 `priority_recompute` 稽核紀錄（班級、原狀態、新狀態）。
   - 抽籤後取消不會重新計算。
+- **恢復報名**（誤按取消時用，管理員在名單按「恢復報名」，報名截止後也可以）：保留原本的送出時間，回到原本的順序，稽核紀錄 `registration_restore`。取消時稽核紀錄 `registration_cancel` 會記下取消前的狀態（`from`），抽籤後恢復依此判斷。規則：講座抽籤前回到抽籤候選並重算優先名額（較晚報名的班可能從優先錄取改回抽籤候選，記在 `priority_recompute`）；講座抽籤後依取消前的狀態恢復，原本占名額的要還有空缺（已遞補給別班就不能恢復），抽籤前就取消的不能恢復（請用補報名）；營隊有人數上限且非抽籤制時不可超過上限（含候補制，避免把已錄取者擠成候補）；已抽籤的營隊，錄取學生要有空缺，抽籤前就取消的學生排到未錄取名單最後；學生填寫時同 Email 或同班同座號已有其他有效報名（例如已重新報名）就不能恢復，每班人數上限照算。導師填寫的同班已有另一筆有效報名時也不能恢復。活動已取消或封存時不能恢復。名額與重複檢查都在同一個 UPDATE 敘述內。
 - **抽籤後手動遞補**：錄取者不參加時，管理員先取消該班（講座）或將學生標記不參加（營隊），「抽籤作業」會顯示空缺數與依抽籤序的下一位，按「遞補下一位」並確認後錄取。空缺＝講座「優先＋抽籤名額 − 優先錄取與抽籤錄取班數」、營隊「人數上限 − 錄取且參加的學生數」。空缺檢查與更新在同一個 SQL 敘述內，同時按兩次也只會遞補一位。遞補者在名單、「我的報名」與 CSV 標示「錄取（遞補）」，稽核紀錄 `lottery_backfill`。名額已被遞補後，原錄取學生不能再「恢復參加」（避免超過上限）。抽籤前就標記不參加、抽籤後才恢復的學生沒有參加抽籤，恢復時排到候補名單最後（not_selected，抽籤序接在最後）。「額滿即截止」的營隊已額滿時不能恢復參加。已退費的學生被遞補或恢復參加時，退費區標示「需重新收費」，CSV 顯示「已退費（遞補錄取，需重新收費）」，免登入查詢顯示未繳；重新收費後取消「已退費」勾選即可。
-- 稽核紀錄 `audit_logs`：`login`、`activity_create`、`activity_update`（含修改前後）、`activity_status`、`register`、`registration_cancel`、`priority_recompute`、`lottery_draw`、`lottery_backfill`、`student_withdraw`、`student_restore`、`student_paid`、`student_unpaid`、`student_refunded`、`student_unrefunded`、`allowlist_add`、`allowlist_remove`。
+- 稽核紀錄 `audit_logs`：`login`、`activity_create`、`activity_update`（含修改前後）、`activity_status`、`register`、`registration_cancel`、`registration_restore`、`priority_recompute`、`lottery_draw`、`lottery_backfill`、`student_withdraw`、`student_restore`、`student_paid`、`student_unpaid`、`student_refunded`、`student_unrefunded`、`allowlist_add`、`allowlist_remove`。
 
 ### 取消與刪除活動
 - **取消活動**（臨時不辦）：需填原因（公開顯示）。開放中改為關閉並停止報名；所有報名資料保留，導師在「我的報名」看到「活動已取消：原因」。取消後不可編輯、重新開放或抽籤，可再封存。稽核紀錄 `activity_cancel` 記下原因與當時有效報名數。系統不會自動通知導師，請另行通知。
@@ -162,7 +164,7 @@ npx wrangler dev --local
 
 ## 上線前測試清單
 
-- [x] `npm test` 全部通過（90 項）
+- [x] `npm test` 全部通過（98 項）
 - [x] 本機 `wrangler dev` 端到端：草稿不可報名、優先名額、重複報名、取消、截止前不可抽籤、截止後不可報名、同時抽籤僅一次成功、稽核紀錄筆數正確
 - [x] `@st.tc.edu.tw`、`@tjjh.tc.edu.tw` 帳號可登入；個人 Gmail 被拒絕；`audit_logs` 有 login 紀錄
 - [ ] `scripts/verify-live.sh` 全部 PASS（每次部署後）

@@ -8,7 +8,7 @@ import { HttpError, json, readJson, nowIso } from './http.js';
 import {
   listPublicActivities, validateRegistration, register, listMyRegistrations,
   validateActivity, createActivity, updateActivity, setActivityStatus, getActivity, listAdminActivities,
-  listRegistrations, cancelRegistration, drawLottery, toCsv, toStudentsCsv, toIcs, cancelActivity, deleteActivity, backfillNext,
+  listRegistrations, cancelRegistration, restoreRegistration, drawLottery, toCsv, toStudentsCsv, toIcs, cancelActivity, deleteActivity, backfillNext,
   withdrawStudent, restoreStudent, setStudentPaid, setStudentRefunded, selfCancelRegistration, openRegister, openCancel, openLookup, runScheduledDraws, listOrganizedActivities, paymentSlips, openSupplement
 } from './activities.js';
 
@@ -71,6 +71,7 @@ const ROUTES = [
   ['GET', new RegExp(`^/api/admin/activities/${ID}/registrations$`), adminRegistrations],
   ['GET', new RegExp(`^/api/admin/activities/${ID}/registrations\\.csv$`), adminRegistrationsCsv],
   ['POST', new RegExp(`^/api/admin/activities/${ID}/registrations/${ID}/cancel$`), adminCancelRegistration],
+  ['POST', new RegExp(`^/api/admin/activities/${ID}/registrations/${ID}/restore$`), adminRestoreRegistration],
   ['POST', new RegExp(`^/api/admin/activities/${ID}/draw$`), adminDraw],
   ['POST', new RegExp(`^/api/admin/activities/${ID}/backfill$`), adminBackfill],
   ['POST', new RegExp(`^/api/admin/activities/${ID}/supplement$`), adminSupplement],
@@ -319,6 +320,13 @@ async function adminCancelRegistration({ request, env, params }) {
   const { reason } = await readJson(request);
   await cancelRegistration(requireDb(env), admin, params[0], params[1], reason);
   return json({ ok: true });
+}
+
+// 恢復誤取消的報名（保留原本的送出時間與順序；名額不足時拒絕）
+async function adminRestoreRegistration({ request, env, params }) {
+  const admin = await requireAdmin(request, env);
+  await readJson(request);
+  return json({ registration: await restoreRegistration(requireDb(env), admin, params[0], params[1]) });
 }
 
 async function adminDraw({ request, env, params }) {

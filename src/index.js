@@ -28,7 +28,7 @@ export default {
         if (method === 'POST' || method === 'PUT') checkSameOrigin(request, url);
         return await handler({ request, env, ctx, params: m.slice(1).map(decodeURIComponent) });
       } catch (e) {
-        if (e instanceof HttpError) return json({ error: e.message }, e.status);
+        if (e instanceof HttpError) return json({ ...(e.extra || {}), error: e.message }, e.status);
         console.error(e);
         return json({ error: '系統暫時無法處理，請稍後再試' }, 500);
       }
@@ -325,8 +325,8 @@ async function adminCancelRegistration({ request, env, params }) {
 // 恢復誤取消的報名（保留原本的送出時間與順序；名額不足時拒絕）
 async function adminRestoreRegistration({ request, env, params }) {
   const admin = await requireAdmin(request, env);
-  await readJson(request);
-  return json({ registration: await restoreRegistration(requireDb(env), admin, params[0], params[1]) });
+  const { confirm } = await readJson(request);
+  return json({ registration: await restoreRegistration(requireDb(env), admin, params[0], params[1], { confirm: confirm === true }) });
 }
 
 async function adminDraw({ request, env, params }) {

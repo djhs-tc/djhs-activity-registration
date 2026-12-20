@@ -532,7 +532,7 @@ test('restore before the lottery: back in original order, priority recomputed, a
   assert.deepEqual(status(), { 701: 'priority', 702: 'priority', 703: 'lottery_pool', 704: 'lottery_pool' });
   await assert.rejects(restoreRegistration(DB, admin, 'A', rid), /沒有被取消/);
   const log = JSON.parse(DB.raw.prepare(`SELECT details_json FROM audit_logs WHERE action='registration_restore'`).get().details_json);
-  assert.deepEqual(log, { registration_id: rid, class_code: '701', to: 'lottery_pool' });
+  assert.deepEqual(log, { registration_id: rid, class_code: '701', to: 'lottery_pool', to_waitlist: [] });
   const cancelLog = JSON.parse(DB.raw.prepare(`SELECT details_json FROM audit_logs WHERE action='registration_cancel'`).get().details_json);
   assert.equal(cancelLog.from, 'priority');
 });

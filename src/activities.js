@@ -650,7 +650,8 @@ export async function cancelRegistration(db, admin, activityId, registrationId, 
 // - 講座抽籤前：回到抽籤候選，再依送出時間重算優先名額（可能讓較晚報名的班從優先錄取改回抽籤候選，會記錄在稽核紀錄）。
 // - 講座抽籤後：依取消前的狀態恢復；原本占名額（優先錄取／抽籤錄取）的，要還有空出的名額才能恢復。
 //   抽籤前就取消的（沒有參加抽籤），抽籤後不能恢復，請改用補報名。
-// - 營隊：有人數上限且不是「超過名額抽籤」時，恢復後不可超過上限（含候補制，避免把已錄取的人擠成候補）；
+// - 營隊：「額滿即截止」恢復後不可超過上限；「額滿改候補」可以恢復，但若會把目前正取的人擠成候補，
+//   先回傳 409（needs_confirm 與名單），管理員確認（confirm: true）後才恢復，並把被擠成候補的人記在稽核紀錄；
 //   已抽籤的營隊，原本錄取的學生要有空出的名額，抽籤前就取消的學生排到未錄取名單最後。
 // - 學生填寫：同一 Email、同班同座號已有其他有效報名（例如已重新報名）時不能恢復；每班人數上限照算。
 // 所有名額與重複檢查都在同一個 UPDATE 敘述內，避免同時操作造成超額。
@@ -658,7 +659,7 @@ const RESTORE_CHECKS = {
   // 講座名額：要占名額的狀態，需優先＋抽籤名額大於目前錄取班數
   lectureSeat: `(?3 NOT IN ('priority','selected') OR (SELECT priority_quota + lottery_quota FROM activities WHERE id = ?2)
     > (SELECT COUNT(*) FROM registrations r2 WHERE r2.activity_id = ?2 AND r2.status IN ('priority','selected')))`,
-  surveyCap: `NOT EXISTS (SELECT 1 FROM activities a WHERE a.id = ?2 AND a.kind = 'survey' AND a.max_participants > 0 AND a.overflow_mode != 'lottery'
+  surveyCap: `NOT EXISTS (SELECT 1 FROM activities a WHERE a.id = ?2 AND a.kind = 'survey' AND a.max_participants > 0 AND a.overflow_mode != 'lottery' AND a.waitlist = 0
     AND (SELECT COUNT(*) FROM registration_students s JOIN registrations r ON r.id = s.registration_id WHERE r.activity_id = ?2 AND r.status != 'cancelled' AND s.status = 'active')
       + (SELECT COUNT(*) FROM registration_students WHERE registration_id = ?1 AND status = 'active') > a.max_participants)`,
   surveyDrawn: `NOT EXISTS (SELECT 1 FROM activities a WHERE a.id = ?2 AND a.kind = 'survey' AND a.overflow_mode = 'lottery' AND a.lottery_at IS NOT NULL
@@ -685,7 +686,22 @@ const RESTORE_MESSAGES = {
   classLimit: '這個班的報名人數已達上限，無法恢復'
 };
 
-export async function restoreRegistration(db, admin, activityId, registrationId) {
+// 候補制營隊：恢復這筆報名後，哪些目前正取的學生會變成候補（依送出時間、同時間依學生 id 排序，與 WAITLIST_NO 相同）
+async function displacedByRestore(db, a, registrationId) {
+  if (a.kind !== 'survey' || !a.waitlist || !(a.max_participants > 0) || a.overflow_mode === 'lottery') return [];
+  const { results } = await db.prepare(
+    `SELECT s.id, r.submitted_at, r.class_code, s.seat_no, s.name, (r.id = ?2) AS mine
+     FROM registration_students s JOIN registrations r ON r.id = s.registration_id
+     WHERE r.activity_id = ?1 AND s.status = 'active' AND (r.status != 'cancelled' OR r.id = ?2)
+     ORDER BY r.submitted_at, s.id`
+  ).bind(a.id, registrationId).all();
+  const all = results || [];
+  const before = new Set(all.filter(x => !x.mine).slice(0, a.max_participants).map(x => x.id));
+  const after = new Set(all.slice(0, a.max_participants).map(x => x.id));
+  return all.filter(x => before.has(x.id) && !after.has(x.id)).map(x => ({ class_code: x.class_code, seat_no: x.seat_no, name: x.name }));
+}
+
+export async function restoreRegistration(db, admin, activityId, registrationId, { confirm = false } = {}) {
   const a = await getActivity(db, activityId);
   if (!a) throw new HttpError(404, '找不到此活動');
   if (a.cancelled_at) throw new HttpError(409, '活動已取消，不能恢復報名');
@@ -714,6 +730,10 @@ export async function restoreRegistration(db, admin, activityId, registrationId)
     if (!['priority', 'selected', 'not_selected'].includes(from)) throw new HttpError(409, '查不到這筆報名取消前的狀態，無法自動恢復');
     target = from;
   }
+  const displaced = await displacedByRestore(db, a, registrationId);
+  if (displaced.length && !confirm) {
+    throw new HttpError(409, `恢復後，下列目前正取的學生會改為候補：${displaced.map(d => `${d.class_code} 班 ${d.seat_no} 號 ${d.name}`).join('、')}`, { needs_confirm: true, displaced });
+  }
 
   const checks = Object.keys(RESTORE_CHECKS);
   let results;
@@ -727,9 +747,9 @@ export async function restoreRegistration(db, admin, activityId, registrationId)
       ).bind(registrationId, activityId, target, a.lottery_at || null),
       db.prepare(
         `INSERT INTO audit_logs (actor_email, action, activity_id, details_json)
-         SELECT ?1, 'registration_restore', activity_id, json_object('registration_id', id, 'class_code', class_code, 'to', status)
+         SELECT ?1, 'registration_restore', activity_id, json_object('registration_id', id, 'class_code', class_code, 'to', status, 'to_waitlist', json(?3))
          FROM registrations WHERE id = ?2 AND changes() = 1`
-      ).bind(admin.email, registrationId),
+      ).bind(admin.email, registrationId, JSON.stringify(displaced.map(d => `${d.class_code}-${d.seat_no}`))),
       // 已抽籤的營隊：抽籤前就取消的學生沒有參加抽籤，排到未錄取名單最後（與「恢復參加」相同）
       db.prepare(
         `UPDATE registration_students SET draw_result = 'not_selected', draw_rank = x.rk

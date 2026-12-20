@@ -1,7 +1,9 @@
 export class HttpError extends Error {
-  constructor(status, message) {
+  // extra：要一併回傳給前端的欄位（例如需要確認時的名單）
+  constructor(status, message, extra) {
     super(message);
     this.status = status;
+    this.extra = extra;
   }
 }
 

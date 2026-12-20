@@ -658,3 +658,35 @@ test('restore after camp lottery: selected students need a free seat; students c
   assert.equal((await call(`/api/admin/activities/${id}/backfill`, { body: {}, as: ADMIN })).status, 200);
   assert.match((await restore(call, id, withWinner)).data.error, /錄取名額已滿/);
 });
+
+test('restore in a waitlist camp: lists who would drop to 候補, restores only after confirm', async () => {
+  const { call, DB } = setup();
+  const id = await openSurvey(call, { fill_mode: 'open', max_students_per_class: 30, min_participants: 0, section_size: 2, max_sections: 1, overflow_mode: 'waitlist' });
+  const open = (seat, email) => call('/api/public/registrations', { body: pub(id, { email, seat_no: seat, name: '學生' + seat }) });
+  for (let i = 1; i <= 3; i++) assert.equal((await open(i, `w${i}@gmail.com`)).status, 201);
+  const regs = await adminRegs(call, id);
+  const second = regs.find(r => r.students[0].seat_no === 2).id;
+  assert.equal((await cancel(call, id, second)).status, 200);   // 3 號自動遞補為正取
+  DB.raw.prepare(`UPDATE activities SET deadline_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`).run(id);
+  const ask = await restore(call, id, second);
+  assert.equal(ask.status, 409);
+  assert.equal(ask.data.needs_confirm, true);
+  assert.deepEqual(ask.data.displaced.map(d => d.seat_no), [3]);
+  assert.match(ask.data.error, /701 班 3 號 學生3/);
+  assert.equal(DB.raw.prepare(`SELECT status FROM registrations WHERE id = ?`).get(second).status, 'cancelled');
+  const ok = await call(`/api/admin/activities/${id}/registrations/${second}/restore`, { body: { confirm: true }, as: ADMIN });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  const wl = Object.fromEntries((await adminRegs(call, id)).flatMap(r => r.students).map(s => [s.seat_no, s.waitlist_no]));
+  assert.deepEqual(wl, { 1: 0, 2: 0, 3: 1 });
+  const log = JSON.parse(DB.raw.prepare(`SELECT details_json FROM audit_logs WHERE action='registration_restore'`).get().details_json);
+  assert.deepEqual(log.to_waitlist, ['701-3']);
+});
+
+test('restore in a waitlist camp with room: no confirmation needed', async () => {
+  const { call } = setup();
+  const id = await openSurvey(call, { fill_mode: 'open', max_students_per_class: 30, min_participants: 0, section_size: 2, max_sections: 1, overflow_mode: 'waitlist' });
+  assert.equal((await call('/api/public/registrations', { body: pub(id, { email: 'a@gmail.com', seat_no: 1 }) })).status, 201);
+  const rid = (await adminRegs(call, id))[0].id;
+  assert.equal((await cancel(call, id, rid)).status, 200);
+  assert.equal((await restore(call, id, rid)).status, 200);
+});

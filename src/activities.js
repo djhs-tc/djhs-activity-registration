@@ -172,7 +172,7 @@ export async function listMyRegistrations(db, email) {
   return attachStudents(results || [], students || []);
 }
 
-// ---------- 繳費單（管理員與承辦人） ----------
+// ---------- 繳費單／通知單（管理員與承辦人；免費營隊印通知單） ----------
 export async function listOrganizedActivities(db, email) {
   const { results } = await db.prepare(
     `SELECT ${ACTIVITY_COLUMNS}, organizer_email, ${STUDENT_COUNTS('a')} FROM activities a WHERE organizer_email = ?1 AND status != 'draft' ORDER BY starts_at`
@@ -183,10 +183,10 @@ export async function listOrganizedActivities(db, email) {
 export async function paymentSlips(db, user, activityId) {
   const a = await getActivity(db, activityId);
   if (!a) throw new HttpError(404, '找不到此活動');
-  if (!user.isAdmin && a.organizer_email !== String(user.email || '').toLowerCase()) throw new HttpError(403, '只有管理員或此活動的承辦人可以列印繳費單');
-  if (a.kind !== 'survey' || !Number(a.fee)) throw new HttpError(409, '此活動免費，不需要繳費單');
+  if (!user.isAdmin && a.organizer_email !== String(user.email || '').toLowerCase()) throw new HttpError(403, '只有管理員或此活動的承辦人可以列印繳費單或通知單');
+  if (a.kind !== 'survey') throw new HttpError(409, '講座不提供繳費單或通知單');
   const lottery = a.overflow_mode === 'lottery' && Number(a.max_participants) > 0;
-  if (lottery && !a.lottery_at) throw new HttpError(409, '此營隊尚未抽籤，抽籤後才能列印繳費單');
+  if (lottery && !a.lottery_at) throw new HttpError(409, '此營隊尚未抽籤，抽籤後才能列印' + (Number(a.fee) ? '繳費單' : '通知單'));
   const { results } = await db.prepare(
     `SELECT r.class_code, s.seat_no, s.name, s.paid, s.refunded, ${WAITLIST_NO} AS waitlist_no, s.draw_result
      FROM registration_students s JOIN registrations r ON r.id = s.registration_id

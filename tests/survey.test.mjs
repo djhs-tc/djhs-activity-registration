@@ -590,7 +590,9 @@ test('payment slips: admin or the organizer only; only 正取 participants; free
   assert.deepEqual((await call('/api/my/organized', { as: ORG })).data.activities.map(a => a.id), [id]);
   assert.deepEqual((await call('/api/my/organized', { as: T1 })).data.activities, []);
   const free = await openSurvey(call, { min_participants: 0, fee: 0 });
-  assert.match((await call(`/api/activities/${free}/payment-slips`, { as: ADMIN })).data.error, /免費/);
+  const notice = await call(`/api/activities/${free}/payment-slips`, { as: ADMIN });
+  assert.equal(notice.status, 200, 'free camps get notices instead of payment slips');
+  assert.equal(notice.data.activity.fee, 0);
   assert.match((await call('/api/admin/activities', { body: surveyBody({ pay_due: '11/6' }), as: ADMIN })).data.error, /繳費期限/);
   void DB;
 });

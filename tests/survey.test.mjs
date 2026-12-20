@@ -690,3 +690,47 @@ test('restore in a waitlist camp with room: no confirmation needed', async () =>
   assert.equal((await cancel(call, id, rid)).status, 200);
   assert.equal((await restore(call, id, rid)).status, 200);
 });
+
+test('organizer edits own camp: fee, pay info, threshold, description, venue, times; nothing else', async () => {
+  const { call, DB } = setup();
+  const ORG = 'org@st.tc.edu.tw';
+  const id = await openSurvey(call, { fill_mode: 'open', max_students_per_class: 30, organizer_email: ORG, section_size: 30, max_sections: 1, overflow_mode: 'waitlist', allowed_grades: '78', pay_info: '請於期限內繳至教務處教學組' });
+  const mine = async () => (await call('/api/my/organized', { as: ORG })).data.activities.find(a => a.id === id);
+  const base = await mine();
+  const put = (body, as = ORG) => call(`/api/my/organized/${id}`, { method: 'PUT', body, as });
+  // 非承辦人、未登入都不行
+  assert.equal((await put({ fee: 0, base }, T1)).status, 403);
+  assert.equal((await put({ fee: 0, base }, null)).status, 401);
+  const before = DB.raw.prepare(`SELECT * FROM activities WHERE id = ?`).get(id);
+  const r = await put({ fee: 0, min_participants: 0, pay_info: '', description: '已確定開班，免費', venue: '大甲', starts_time: '09:00',
+    // 不允許的欄位會被忽略
+    title: '亂改', max_participants: 999, deadline_date: '2099-01-01', organizer_email: 'x@st.tc.edu.tw', base });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const after = DB.raw.prepare(`SELECT * FROM activities WHERE id = ?`).get(id);
+  assert.deepEqual([after.fee, after.min_participants, after.pay_info, after.description, after.venue], [0, 0, '', '已確定開班，免費', '大甲']);
+  assert.notEqual(after.starts_at, before.starts_at);
+  for (const k of ['title', 'max_participants', 'deadline_at', 'organizer_email', 'waitlist', 'fill_mode', 'login_required', 'allowed_grades', 'section_size', 'max_sections']) assert.equal(after[k], before[k], k);
+  const log = JSON.parse(DB.raw.prepare(`SELECT details_json FROM audit_logs WHERE action = 'activity_update'`).get().details_json);
+  assert.equal(log.by, 'organizer');
+  assert.equal(log.before.fee, 100);
+  // 舊的表單（base 過期）不能覆蓋
+  assert.equal((await put({ fee: 50, base })).status, 409);
+  // 驗證規則照舊：結束不可早於開始
+  assert.match((await put({ ends_date: '2000-01-01', base: await mine() })).data.error, /結束時間/);
+  // 管理員路由仍只限管理員
+  assert.equal((await call(`/api/admin/activities/${id}`, { method: 'PUT', body: { ...surveyBody(), base }, as: ORG })).status, 403);
+});
+
+test('organizer: drafts refused, fee locked after the camp lottery but description still editable', async () => {
+  const { call, DB } = setup();
+  const ORG = 'org@st.tc.edu.tw';
+  const c = await call('/api/admin/activities', { body: surveyBody({ organizer_email: ORG }), as: ADMIN });
+  const draft = c.data.activity.id;
+  assert.equal((await call(`/api/my/organized/${draft}`, { method: 'PUT', body: { fee: 0, base: c.data.activity }, as: ORG })).status, 404);
+  const id = await openSurvey(call, { fill_mode: 'open', max_students_per_class: 30, min_participants: 0, organizer_email: ORG, max_participants: 1, overflow_mode: 'lottery' });
+  DB.raw.prepare(`UPDATE activities SET lottery_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`).run(id);
+  const base = (await call('/api/my/organized', { as: ORG })).data.activities.find(a => a.id === id);
+  assert.match((await call(`/api/my/organized/${id}`, { method: 'PUT', body: { fee: 0, base }, as: ORG })).data.error, /抽籤後/);
+  const ok = await call(`/api/my/organized/${id}`, { method: 'PUT', body: { description: '集合地點：校門口', base }, as: ORG });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+});

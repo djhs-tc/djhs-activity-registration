@@ -52,6 +52,7 @@ GitHub main 推送 ──► Cloudflare Workers Builds（deploy command: npx wra
 | GET | `/api/admin/activities/:id/registrations.csv` | 管理員 | CSV 匯出（Excel 可直接開啟，已防公式注入） |
 | POST | `/api/admin/activities/:id/registrations/:rid/cancel` | 管理員 | 取消某班報名 `{reason}` |
 | POST | `/api/admin/activities/:id/registrations/:rid/restore` | 管理員 | 恢復誤取消的報名（保留原送出時間與順序；名額不足時拒絕）。`{confirm: true}`：候補制營隊會把他人擠成候補時，確認後才恢復（未確認回 409，含 `needs_confirm`、`displaced` 名單） |
+| PUT | `/api/my/organized/:id` | 該活動承辦人 | 承辦人修改自己承辦的活動（非草稿）：只能改費用、繳費期限與方式、成團人數門檻、活動說明、地點、活動時間，其他欄位一律沿用原值；檢查規則、抽籤後鎖定與 `base` 樂觀鎖同管理員；稽核紀錄 `activity_update` 標 `by: organizer` |
 | GET | `/api/admin/activities/:id/calendar.ics` | 管理員 | 行事曆檔：開放報名、報名截止、活動當天三個事件，內建前 1 天／前 1 小時提醒，承辦人列為與會者 |
 | POST | `/api/admin/activities/:id/draw` | 管理員 | 執行抽籤（截止後、僅一次；意願調查不適用） |
 | POST | `/api/admin/activities/:id/backfill` | 管理員 | 抽籤後手動遞補：依抽籤序錄取下一位未錄取者（一次一位，需有空缺） |
@@ -91,6 +92,8 @@ GitHub main 推送 ──► Cloudflare Workers Builds（deploy command: npx wra
 - 每個活動必填**承辦人姓名與信箱**。姓名顯示在公開活動頁；信箱只有管理員可見（公開 API 不回傳）。
 - 管理後台「活動管理」每個活動有「加入 Google 日曆」按鈕（開放報名／報名截止／活動當天），已預先把承辦人加為邀請對象；在 Google 日曆儲存並傳送邀請後，承辦人即收到通知並由日曆提醒。也可下載 `.ics`（內建前 1 天與前 1 小時提醒）。
 - 截止事件的說明依活動類型提示下一步（講座：執行抽籤；意願調查：統計人數與收費）。修改活動時間後需重新加入行事曆。
+- **承辦人自行修改**：承辦人以承辦人信箱登入，在「我的報名」上方「我承辦的活動」按「修改活動資訊」，可改費用、繳費期限與方式、成團人數門檻、活動說明、地點與活動時間（`PUT /api/my/organized/:id`）。名額、報名時間、填寫方式、開放年級等報名規則仍只有管理員能改；抽籤後費用與成團門檻鎖定。
+- **費用與說明一致性提醒**（前端 `feeWarnings`）：管理員與承辦人儲存營隊時，若費用為免費但說明仍有金額或「材料費／繳費」字樣、繳費方式說明未清空，或收費金額與說明不同、說明寫「免費」，或成團門檻與說明的「達 N 人」不同，會跳出確認視窗，可回去修改或照樣儲存。
 - 目前系統本身不寄信：Cloudflare 寄信需要自有網域（現用 `workers.dev`）。日後若購買網域，可改為定時自動寄送附報名人數的 Email 給承辦人。
 
 ### 營隊意願調查（`kind = survey`）
@@ -164,7 +167,7 @@ npx wrangler dev --local
 
 ## 上線前測試清單
 
-- [x] `npm test` 全部通過（100 項）
+- [x] `npm test` 全部通過（102 項）
 - [x] 本機 `wrangler dev` 端到端：草稿不可報名、優先名額、重複報名、取消、截止前不可抽籤、截止後不可報名、同時抽籤僅一次成功、稽核紀錄筆數正確
 - [x] `@st.tc.edu.tw`、`@tjjh.tc.edu.tw` 帳號可登入；個人 Gmail 被拒絕；`audit_logs` 有 login 紀錄
 - [ ] `scripts/verify-live.sh` 全部 PASS（每次部署後）

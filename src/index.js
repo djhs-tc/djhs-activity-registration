@@ -9,7 +9,7 @@ import {
   listPublicActivities, validateRegistration, register, listMyRegistrations,
   validateActivity, createActivity, updateActivity, setActivityStatus, getActivity, listAdminActivities,
   listRegistrations, cancelRegistration, restoreRegistration, drawLottery, toCsv, toStudentsCsv, toIcs, cancelActivity, deleteActivity, backfillNext,
-  withdrawStudent, restoreStudent, setStudentPaid, setStudentRefunded, selfCancelRegistration, openRegister, openCancel, openLookup, runScheduledDraws, listOrganizedActivities, paymentSlips, openSupplement
+  withdrawStudent, restoreStudent, setStudentPaid, setStudentRefunded, selfCancelRegistration, openRegister, openCancel, openLookup, runScheduledDraws, listOrganizedActivities, organizerUpdateActivity, paymentSlips, openSupplement
 } from './activities.js';
 
 export default {
@@ -82,6 +82,7 @@ const ROUTES = [
   ['GET', /^\/api\/admin\/settings$/, adminGetSettings],
   ['POST', /^\/api\/admin\/settings$/, adminSetSettings],
   ['GET', /^\/api\/my\/organized$/, myOrganized],
+  ['PUT', new RegExp(`^/api/my/organized/${ID}$`), organizerUpdate],
   ['GET', new RegExp(`^/api/activities/${ID}/payment-slips$`), activitySlips],
   ['GET', /^\/api\/admin\/allowed-emails$/, adminListAllowed],
   ['POST', /^\/api\/admin\/allowed-emails$/, adminAddAllowed],
@@ -207,6 +208,12 @@ async function publicCancel({ request, env }) {
 async function myOrganized({ request, env }) {
   const user = await requireUser(request, env);
   return json({ activities: await listOrganizedActivities(requireDb(env), user.email) });
+}
+
+// 承辦人：修改自己承辦活動的限定欄位（費用、繳費說明與期限、成團門檻、說明、地點、活動時間）
+async function organizerUpdate({ request, env, params }) {
+  const user = await requireUser(request, env);
+  return json({ activity: await organizerUpdateActivity(requireDb(env), user, params[0], await readJson(request)) });
 }
 
 // 繳費單資料：管理員或該活動承辦人

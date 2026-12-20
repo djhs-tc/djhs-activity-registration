@@ -175,7 +175,7 @@ export async function listMyRegistrations(db, email) {
 // ---------- 繳費單（管理員與承辦人） ----------
 export async function listOrganizedActivities(db, email) {
   const { results } = await db.prepare(
-    `SELECT ${ACTIVITY_COLUMNS}, ${STUDENT_COUNTS('a')} FROM activities a WHERE organizer_email = ?1 AND status != 'draft' ORDER BY starts_at`
+    `SELECT ${ACTIVITY_COLUMNS}, organizer_email, ${STUDENT_COUNTS('a')} FROM activities a WHERE organizer_email = ?1 AND status != 'draft' ORDER BY starts_at`
   ).bind(String(email || '').toLowerCase()).all();
   return results || [];
 }
@@ -482,7 +482,39 @@ export async function createActivity(db, admin, a) {
 // 修改後依報名順序重新計算優先錄取（名額調整會影響哪些班級是 priority）。
 // base：編輯畫面開啟時的活動內容。若期間已被他人（或其他分頁）修改，拒絕儲存，避免舊表單覆蓋新資料。
 // 直接呼叫時可省略（undefined）；API 一律傳入，缺少時視為過期表單。
-export async function updateActivity(db, admin, id, a, base) {
+// 承辦人可自行修改的欄位（限自己承辦、非草稿的活動）；名額、報名時間、填寫方式等報名規則只有管理員能改。
+// 費用與成團門檻只適用營隊；抽籤後兩者鎖定（沿用 LOCKED_AFTER_DRAW）。
+export const ORGANIZER_FIELDS = ['venue', 'description', 'starts_at', 'ends_at', 'fee', 'pay_due', 'pay_info', 'min_participants'];
+const ORGANIZER_INPUTS = ['venue', 'description', 'starts_date', 'starts_time', 'ends_date', 'ends_time', 'fee', 'pay_due', 'pay_info', 'min_participants'];
+
+// 把資料庫中的活動轉回 validateActivity 吃的表單格式（時間拆成臺灣日期＋時間）
+function activityToForm(r) {
+  const tp = iso => { const d = new Date(Date.parse(iso) + 8 * 3600e3).toISOString(); return [d.slice(0, 10), d.slice(11, 16)]; };
+  const body = { ...r };
+  for (const k of ['starts', 'ends', 'opens', 'deadline', 'draw']) {
+    if (r[k + '_at']) [body[k + '_date'], body[k + '_time']] = tp(r[k + '_at']);
+  }
+  body.overflow_mode = Number(r.waitlist) ? 'waitlist' : r.overflow_mode;
+  body.fill_mode = r.fill_mode === 'student' && Number(r.login_required) === 0 ? 'open' : r.fill_mode;
+  body.draw_mode = r.draw_at ? 'auto' : 'manual';
+  body.allowed_grades = r.allowed_grades || '789';
+  return body;
+}
+
+export async function organizerUpdateActivity(db, user, id, body) {
+  const before = await getActivity(db, id);
+  if (!before || before.status === 'draft') throw new HttpError(404, '找不到此活動');
+  if (before.organizer_email !== String(user.email || '').toLowerCase()) throw new HttpError(403, '只有此活動的承辦人可以修改');
+  // 以目前內容為底，只套用承辦人可改的欄位，再用與管理員相同的檢查驗證
+  const merged = activityToForm(before);
+  for (const k of ORGANIZER_INPUTS) if (body[k] !== undefined) merged[k] = body[k];
+  const a = validateActivity(merged);
+  const other = Object.keys(pick(before)).filter(k => !ORGANIZER_FIELDS.includes(k) && String(a[k] ?? '') !== String(before[k] ?? ''));
+  if (other.length) throw new HttpError(409, '此活動有其他設定需要管理員調整後才能修改，請洽教學組');
+  return updateActivity(db, user, id, a, body.base ?? null, { by: 'organizer' });
+}
+
+export async function updateActivity(db, admin, id, a, base, { by = 'admin' } = {}) {
   const before = await getActivity(db, id);
   if (!before) throw new HttpError(404, '找不到此活動');
   if (base !== undefined) {
@@ -508,7 +540,7 @@ export async function updateActivity(db, admin, id, a, base) {
     ).bind(id, a.title, a.speaker, a.venue, a.audience, a.description, a.starts_at, a.ends_at, a.opens_at, a.deadline_at, a.priority_quota, a.lottery_quota, a.max_students_per_class, a.organizer_name, a.organizer_email, a.fee, a.min_participants, a.max_participants, a.overflow_mode, a.fill_mode, a.login_required, a.draw_at, a.section_size, a.max_sections, a.waitlist, a.pay_due, a.pay_info, a.allowed_grades, before.lottery_at),
     db.prepare(
       `INSERT INTO audit_logs (actor_email, action, activity_id, details_json) SELECT ?1, 'activity_update', ?2, ?3 WHERE changes() = 1`
-    ).bind(admin.email, id, JSON.stringify({ before: pick(before), after: a })),
+    ).bind(admin.email, id, JSON.stringify({ before: pick(before), after: a, by })),
     ...recomputePriority(db, id, admin.email, 'activity_update')
   ]);
   if (!res.meta.changes) throw new HttpError(409, '活動狀態已變更，請重新整理後再修改');
